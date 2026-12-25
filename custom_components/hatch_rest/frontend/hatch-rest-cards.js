@@ -53,8 +53,10 @@ function escapeHtml(str) {
 
 function formatSoundName(sound) {
   if (!sound) return "No Sound";
-  const key = String(sound).toLowerCase();
+  const raw = String(sound).trim();
+  const key = raw.toLowerCase();
   if (SOUND_LABELS[key]) return SOUND_LABELS[key];
+  if (raw.includes(" ")) return raw;
   return key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, " ");
 }
 
@@ -236,24 +238,50 @@ function getLiveLightVisual(hass, lightEntityId, powerEntityId, fallbackProg) {
   return { isLit: false, rgb: null, brightness: 0 };
 }
 
-function getLiveSoundIcon(hass, mediaEntityId, powerEntityId, fallbackSound) {
+function getLiveSoundInfo(hass, mediaEntityId, soundEntityId, powerEntityId, fallbackSound) {
   const powerState = powerEntityId ? hass?.states?.[powerEntityId] : null;
   if (powerState && powerState.state === "off") {
-    return null;
+    return { sound: null, icon: null, volumePct: null };
   }
 
   const mediaState = mediaEntityId ? hass?.states?.[mediaEntityId] : null;
+  const soundState = soundEntityId ? hass?.states?.[soundEntityId] : null;
+  const volumeLevel = mediaState?.attributes?.volume_level;
+  const volumePct =
+    typeof volumeLevel === "number" ? Math.round(volumeLevel * 100) : null;
+
   if (mediaState && mediaState.state === "playing") {
     const src = mediaState.attributes?.source;
     if (src && String(src).toLowerCase() !== "none") {
-      return getSoundIcon(src);
+      return { sound: formatSoundName(src), icon: getSoundIcon(src), volumePct };
     }
   }
 
-  if (fallbackSound && String(fallbackSound).toLowerCase() !== "none") {
-    return getSoundIcon(fallbackSound);
+  const selectSound = soundState?.state;
+  if (
+    selectSound &&
+    !["none", "unknown", "unavailable"].includes(String(selectSound).toLowerCase())
+  ) {
+    return {
+      sound: formatSoundName(selectSound),
+      icon: getSoundIcon(selectSound),
+      volumePct,
+    };
   }
-  return null;
+
+  if (fallbackSound && String(fallbackSound).toLowerCase() !== "none") {
+    return {
+      sound: formatSoundName(fallbackSound),
+      icon: getSoundIcon(fallbackSound),
+      volumePct,
+    };
+  }
+
+  return { sound: null, icon: null, volumePct };
+}
+
+function getLiveSoundIcon(hass, mediaEntityId, powerEntityId, fallbackSound, soundEntityId = null) {
+  return getLiveSoundInfo(hass, mediaEntityId, soundEntityId, powerEntityId, fallbackSound).icon;
 }
 
 /**
@@ -860,7 +888,7 @@ class HatchRestDialog extends HTMLElement {
 
     const isOff = powerState ? powerState.state === "off" : false;
     const liveLight = getLiveLightVisual(this._hass, lightId, powerId, null);
-    const liveSoundIcon = getLiveSoundIcon(this._hass, mediaId, powerId, null);
+    const liveSoundIcon = getLiveSoundIcon(this._hass, mediaId, powerId, null, soundId);
     const hatchSvg = renderMiniHatchSvg({ ...liveLight, size: 36 });
 
     const brightPct = liveLight.isLit
@@ -1306,12 +1334,14 @@ class HatchRestProgramCard extends HTMLElement {
     if (_sharedHatchDialog?.isConnected) {
       _sharedHatchDialog.updateHass(hass);
     }
+    const { powerId, lightId, mediaId, soundId, timerId } = this._getEntities();
     const watched = [
       this._config.entity,
-      this._getPowerEntityId(),
-      this._getLightEntityId(),
-      this._getMediaEntityId(),
-      this._getTimerEntityId(),
+      powerId,
+      lightId,
+      mediaId,
+      soundId,
+      timerId,
     ].filter(Boolean);
     if (!oldHass || watched.some((id) => oldHass.states?.[id] !== hass?.states?.[id])) {
       this._render();
@@ -1339,32 +1369,28 @@ class HatchRestProgramCard extends HTMLElement {
     return this._isRunningNow() ? 2 : 1;
   }
 
+  _getEntities() {
+    return resolveDeviceEntities(this._hass, this._config);
+  }
+
   _getPowerEntityId() {
-    return (
-      this._config.power_entity ||
-      deriveSiblingEntity(this._config.entity, "_programs", "switch", "_switch")
-    );
+    return this._getEntities().powerId;
   }
 
   _getLightEntityId() {
-    return (
-      this._config.light_entity ||
-      deriveSiblingEntity(this._config.entity, "_programs", "light", "_light")
-    );
+    return this._getEntities().lightId;
   }
 
   _getMediaEntityId() {
-    return (
-      this._config.media_entity ||
-      deriveSiblingEntity(this._config.entity, "_programs", "media_player", "_media_player")
-    );
+    return this._getEntities().mediaId;
+  }
+
+  _getSoundEntityId() {
+    return this._getEntities().soundId;
   }
 
   _getTimerEntityId() {
-    return (
-      this._config.timer_entity ||
-      deriveSiblingEntity(this._config.entity, "_programs", "sensor", "_timer_ends")
-    );
+    return this._getEntities().timerId;
   }
 
   _isDeviceOn() {
@@ -1455,9 +1481,7 @@ class HatchRestProgramCard extends HTMLElement {
     this.style.display = "";
 
     const title = this._config.title || deriveDeviceTitle(stateObj, "Hatch Rest");
-    const powerId = this._getPowerEntityId();
-    const lightId = this._getLightEntityId();
-    const mediaId = this._getMediaEntityId();
+    const { powerId, lightId, mediaId, soundId, timerId } = this._getEntities();
     const hasPowerEntity = Boolean(powerId && this._hass?.states?.[powerId]);
 
     const liveLight = getLiveLightVisual(
@@ -1466,12 +1490,14 @@ class HatchRestProgramCard extends HTMLElement {
       powerId,
       running?.prog
     );
-    const liveSoundIcon = getLiveSoundIcon(
+    const liveSound = getLiveSoundInfo(
       this._hass,
       mediaId,
+      soundId,
       powerId,
       running?.prog?.sound
     );
+    const liveSoundIcon = liveSound.icon;
     const hatchSvg = renderMiniHatchSvg({ ...liveLight, size: 34 });
     const hatchBadgeHtml = `
       ${hatchSvg}
@@ -1482,7 +1508,6 @@ class HatchRestProgramCard extends HTMLElement {
       }
     `;
 
-    const timerId = this._getTimerEntityId();
     const timerState = timerId ? this._hass?.states?.[timerId] : null;
     let sleepTimerText = null;
     if (
@@ -1681,8 +1706,7 @@ class HatchRestProgramCard extends HTMLElement {
         ? findNextProgram(programs, now)
         : null;
 
-      let statusPrefix = deviceOn ? "Idle" : "Off";
-      let secondaryText = statusPrefix;
+      let nextText = null;
       if (next) {
         const dayLabel =
           next.dayOffset === 0
@@ -1690,13 +1714,66 @@ class HatchRestProgramCard extends HTMLElement {
             : next.dayOffset === 1
             ? "Tomorrow"
             : DAY_NAMES[next.start.getDay()];
-        secondaryText = `${statusPrefix} · Next: ${next.prog.name || `Program ${next.prog.slot}`} · ${dayLabel} ${next.prog.time}`;
+        nextText = `Next: ${next.prog.name || `Program ${next.prog.slot}`} · ${dayLabel} ${next.prog.time}`;
       }
+
+      const brightnessPct = liveLight.isLit
+        ? Math.round((liveLight.brightness / 255) * 100)
+        : 0;
+      const colorCss = liveLight.isLit
+        ? formatColorCss(liveLight.rgb, liveLight.brightness)
+        : null;
+      const accentColor =
+        liveLight.isLit && Array.isArray(liveLight.rgb) && !isRainbowColor(liveLight.rgb)
+          ? `rgb(${liveLight.rgb[0]}, ${liveLight.rgb[1]}, ${liveLight.rgb[2]})`
+          : "var(--primary-color)";
+
+      const hasActiveMedia = deviceOn && (liveLight.isLit || Boolean(liveSound.sound) || Boolean(sleepTimerText));
+      const metaItems = [];
+      if (deviceOn && liveSound.sound) {
+        metaItems.push(
+          `<span class="mush-meta-item" title="${escapeHtml(liveSound.sound)}"><ha-icon icon="${escapeHtml(liveSound.icon || "mdi:music-note")}"></ha-icon>${escapeHtml(liveSound.sound)}${liveSound.volumePct !== null ? ` ${liveSound.volumePct}%` : ""}</span>`
+        );
+      }
+      if (deviceOn && liveLight.isLit) {
+        metaItems.push(
+          `<span class="mush-meta-item" title="${isRainbowColor(liveLight.rgb) ? "Rainbow" : "Light color"}">${colorCss ? `<span class="hatch-color-dot" style="background:${colorCss};"></span>` : `<ha-icon icon="mdi:brightness-6"></ha-icon>`}${brightnessPct}%</span>`
+        );
+      }
+      if (deviceOn && sleepTimerText) {
+        metaItems.push(
+          `<span class="mush-meta-item" title="Sleep Timer"><ha-icon icon="mdi:timer-outline"></ha-icon>Timer ${escapeHtml(sleepTimerText)}</span>`
+        );
+      }
+
+      const statusPrefix = deviceOn ? "Idle" : "Off";
+      const fallbackSecondary = nextText ? `${statusPrefix} · ${nextText}` : statusPrefix;
 
       this.shadowRoot.innerHTML = `
         <style>
           ${SHARED_CARD_STYLES}
           ha-card { cursor: pointer; }
+          .hatch-color-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 18%, transparent);
+          }
+          .idle-meta {
+            flex-wrap: wrap;
+            row-gap: 2px;
+          }
+          .idle-next {
+            font-size: 11px;
+            line-height: 15px;
+            color: var(--secondary-text-color);
+            opacity: 0.85;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
         </style>
         <ha-card>
           <div class="mush-header">
@@ -1706,12 +1783,17 @@ class HatchRestProgramCard extends HTMLElement {
               </div>
               <div class="mush-info">
                 <div class="mush-primary">${escapeHtml(title)}</div>
-                <div class="mush-secondary">${escapeHtml(secondaryText)}</div>
+                ${
+                  hasActiveMedia
+                    ? `<div class="mush-secondary mush-meta-row idle-meta">${metaItems.join("")}</div>
+                       ${nextText ? `<div class="idle-next">${escapeHtml(nextText)}</div>` : ""}`
+                    : `<div class="mush-secondary">${escapeHtml(fallbackSecondary)}</div>`
+                }
               </div>
             </div>
             ${
               hasPowerEntity
-                ? `<button class="mush-icon-btn ${deviceOn ? "active" : ""}" data-action="power" title="${deviceOn ? "Turn off" : "Turn on"}" aria-label="${deviceOn ? "Turn off" : "Turn on"}">
+                ? `<button class="mush-icon-btn ${deviceOn ? "active" : ""}" style="--btn-accent: ${accentColor};" data-action="power" title="${deviceOn ? "Turn off" : "Turn on"}" aria-label="${deviceOn ? "Turn off" : "Turn on"}">
                      <ha-icon icon="mdi:power"></ha-icon>
                    </button>`
                 : ""
@@ -1790,11 +1872,13 @@ class HatchRestFavoritesCard extends HTMLElement {
     if (_sharedHatchDialog?.isConnected) {
       _sharedHatchDialog.updateHass(hass);
     }
+    const { powerId, lightId, mediaId, soundId } = this._getEntities();
     const watched = [
       this._config.entity,
-      this._getPowerEntityId(),
-      this._getLightEntityId(),
-      this._getMediaEntityId(),
+      powerId,
+      lightId,
+      mediaId,
+      soundId,
     ].filter(Boolean);
     if (!oldHass || watched.some((id) => oldHass.states?.[id] !== hass?.states?.[id])) {
       this._render();
@@ -1805,25 +1889,24 @@ class HatchRestFavoritesCard extends HTMLElement {
     return 3;
   }
 
+  _getEntities() {
+    return resolveDeviceEntities(this._hass, this._config);
+  }
+
   _getPowerEntityId() {
-    return (
-      this._config.power_entity ||
-      deriveSiblingEntity(this._config.entity, "_favorite", "switch", "_switch")
-    );
+    return this._getEntities().powerId;
   }
 
   _getLightEntityId() {
-    return (
-      this._config.light_entity ||
-      deriveSiblingEntity(this._config.entity, "_favorite", "light", "_light")
-    );
+    return this._getEntities().lightId;
   }
 
   _getMediaEntityId() {
-    return (
-      this._config.media_entity ||
-      deriveSiblingEntity(this._config.entity, "_favorite", "media_player", "_media_player")
-    );
+    return this._getEntities().mediaId;
+  }
+
+  _getSoundEntityId() {
+    return this._getEntities().soundId;
   }
 
   _selectOption(option) {
@@ -1862,9 +1945,7 @@ class HatchRestFavoritesCard extends HTMLElement {
     const title =
       this._config.title || `${deriveDeviceTitle(stateObj, "Hatch Rest")} Favorites`;
     const activeOption = stateObj.state;
-    const powerId = this._getPowerEntityId();
-    const lightId = this._getLightEntityId();
-    const mediaId = this._getMediaEntityId();
+    const { powerId, lightId, mediaId, soundId } = this._getEntities();
     const powerState = powerId ? this._hass?.states?.[powerId] : null;
     const isOff = powerState ? powerState.state === "off" : false;
 
@@ -1921,7 +2002,8 @@ class HatchRestFavoritesCard extends HTMLElement {
       this._hass,
       mediaId,
       powerId,
-      activeFav?.sound
+      activeFav?.sound,
+      soundId
     );
     const hatchBadgeHtml = `
       ${hatchSvg}
